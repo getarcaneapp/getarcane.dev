@@ -1,0 +1,129 @@
+---
+title: pkgver
+description: Parse and compare apk, deb, rpm, pacman, and Python package versions.
+---
+
+import ModuleInfo from "../../components/ModuleInfo.astro";
+
+`pkgver` parses and orders package versions the way each package manager does. It covers Alpine,
+Debian, RPM, Arch Linux, and Python versions, depends only on the standard library, and does not
+allocate when it parses or compares.
+
+<ModuleInfo path="kit.getarcane.app/pkgver" />
+
+## Quick start
+
+```go
+import "kit.getarcane.app/pkgver"
+
+installed, err := pkgver.Parse[pkgver.Deb]("1:2.36-9+deb12u4")
+if err != nil {
+	return err
+}
+fixed, err := pkgver.Parse[pkgver.Deb]("1:2.36-9+deb12u7")
+if err != nil {
+	return err
+}
+if installed.Compare(fixed) < 0 {
+	// The installed package is older than the fix.
+}
+```
+
+## Formats
+
+Each format is its own type, so the compiler stops you from comparing a Debian version with an RPM
+one.
+
+| Type     | Used by                    | Example                       |
+| -------- | -------------------------- | ----------------------------- |
+| `APK`    | Alpine (`apk`)             | `1.2.3_rc1-r0`                |
+| `Deb`    | Debian, Ubuntu (`dpkg`)    | `1:2.36-9+deb12u4`            |
+| `RPM`    | RHEL, Fedora, SUSE (`rpm`) | `1:3.0.7-27.el9_4`            |
+| `Pacman` | Arch Linux (`pacman`)      | `1:2.42.r5.gabc-3`            |
+| `PEP440` | Python (`pip`, PyPI)       | `1!2.0rc1.post2.dev3+local.1` |
+
+## Parse, validate, compare
+
+Three generic functions take the format as a type argument:
+
+```go
+v, err := pkgver.Parse[pkgver.RPM]("1.0-1.el9")
+
+ok := pkgver.Valid[pkgver.APK]("1.2.3-r0")
+
+// Parses both strings, then compares them.
+c, err := pkgver.Compare[pkgver.PEP440]("1.0rc1", "1.0")
+```
+
+`Compare` returns `-1`, `0`, or `+1` when the first version is older than, equal to, or newer than
+the second. Every type also has a `Compare` method with the same result, which works with the
+standard library as it is:
+
+```go
+slices.SortFunc(versions, pkgver.Deb.Compare)
+newest := slices.MaxFunc(versions, pkgver.Deb.Compare)
+```
+
+A version that does not parse returns an error that wraps `pkgver.ErrInvalidVersion`:
+
+```go
+if _, err := pkgver.Parse[pkgver.Deb]("not a version"); errors.Is(err, pkgver.ErrInvalidVersion) {
+	// Skip the package.
+}
+```
+
+## Working with parsed versions
+
+`Deb`, `RPM`, and `Pacman` are plain structs with exported fields:
+
+| Type     | Fields                          | Format                        |
+| -------- | ------------------------------- | ----------------------------- |
+| `Deb`    | `Epoch`, `Upstream`, `Revision` | `[epoch:]upstream[-revision]` |
+| `RPM`    | `Epoch`, `Version`, `Release`   | `[epoch:]version[-release]`   |
+| `Pacman` | `Epoch`, `Version`, `Release`   | `[epoch:]pkgver[-pkgrel]`     |
+
+```go
+v, _ := pkgver.Parse[pkgver.RPM]("1:3.0.7-27.el9_4")
+fmt.Println(v.Epoch, v.Version, v.Release) // 1 3.0.7 27.el9_4
+```
+
+`APK` is a string type. Converting a string directly, `pkgver.APK(raw)`, skips validation; such
+versions still compare in a stable order.
+
+`PEP440` is opaque. Its `String` method returns the normalized form:
+
+```go
+v, _ := pkgver.Parse[pkgver.PEP440]("v1.0-Preview_2")
+fmt.Println(v) // 1.0rc2
+```
+
+## Ordering rules
+
+Each format follows its package manager's own rules. These are the ones that most often surprise:
+
+| Format   | Rule                                                                   | Example                                |
+| -------- | ---------------------------------------------------------------------- | -------------------------------------- |
+| `APK`    | Pre-release suffixes sort before the bare version, the others after it | `1.1_rc1 < 1.1 < 1.1_p1`               |
+| `APK`    | A dotted number with leading zeros sorts lower                         | `1.01 < 1.1`                           |
+| `Deb`    | `~` sorts before everything, even the end of the version               | `1.0~rc1 < 1.0`                        |
+| `RPM`    | `~` sorts before the bare version and `^` after it                     | `1.0~rc1 < 1.0 < 1.0^git1`             |
+| `RPM`    | Separators only split the version, so they all compare equal           | `2_0 == 2.0`                           |
+| `Pacman` | Trailing letters sort before the bare version                          | `1.0a < 1.0`                           |
+| `Pacman` | The release is ignored unless both versions have one                   | `1.0-1 == 1.0`                         |
+| `PEP440` | Dev, pre, and post releases surround the final release                 | `1.0.dev1 < 1.0rc1 < 1.0 < 1.0.post1`  |
+| `PEP440` | Trailing zeros and spelling variants are equal                         | `1.0 == 1.0.0`, `1.0-alpha.1 == 1.0a1` |
+
+Numbers have no size limit in `Deb`, `RPM`, `Pacman`, and `PEP440`, so date-like and hash-like
+components compare correctly however long they are.
+
+## What is accepted
+
+- `Deb` trims surrounding whitespace. The upstream version must start with a digit.
+- `RPM` trims surrounding whitespace and reads `(none):1.0-1`, the form `rpm --queryformat` prints
+  for a package without an epoch, as epoch 0. An empty version or a non-numeric epoch is an error.
+- `Pacman` accepts a version without a release, as used in dependency constraints.
+- `APK` requires a revision to be written `-r<number>`.
+- `PEP440` accepts everything the specification does, including a leading `v`, any letter case,
+  and `.`, `-`, or `_` as separators. Parsing is ASCII only.
+
+Version specifiers such as `>=1.0,<2` are not part of this module.

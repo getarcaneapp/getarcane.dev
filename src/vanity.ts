@@ -23,6 +23,7 @@ const KIT_MODULES: Record<string, VanityModule> = {
   builds: { repoUrl: KIT_REPO_URL, subdir: "builds" },
   docker: { repoUrl: KIT_REPO_URL, subdir: "docker" },
   "docker/convert": { repoUrl: KIT_REPO_URL, subdir: "docker/convert" },
+  pkgver: { repoUrl: KIT_REPO_URL, subdir: "pkgver" },
   "sys/cgroup": { repoUrl: KIT_REPO_URL, subdir: "sys/cgroup" },
   tripwire: { repoUrl: KIT_REPO_URL, subdir: "tripwire" },
   updater: { repoUrl: KIT_REPO_URL, subdir: "updater" },

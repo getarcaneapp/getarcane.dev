@@ -206,6 +206,11 @@ describe("kit host", () => {
       `${KIT_REPO_URL}/tree/main/docker/convert`,
     ],
     [
+      "/pkgver",
+      `${KIT_HOST}/pkgver git ${KIT_REPO_URL} pkgver`,
+      `${KIT_REPO_URL}/tree/main/pkgver`,
+    ],
+    [
       "/sys/cgroup",
       `${KIT_HOST}/sys/cgroup git ${KIT_REPO_URL} sys/cgroup`,
       `${KIT_REPO_URL}/tree/main/sys/cgroup`,

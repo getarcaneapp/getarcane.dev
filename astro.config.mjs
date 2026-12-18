@@ -60,6 +60,10 @@ export default defineConfig({
           ],
         },
         {
+          label: "Packages",
+          items: [{ slug: "pkgver", badge: { text: "New", variant: "tip" } }],
+        },
+        {
           label: "System",
           items: [{ slug: "sys/bytes" }, { slug: "sys/cgroup" }, { slug: "sys/crypto" }],
         },
