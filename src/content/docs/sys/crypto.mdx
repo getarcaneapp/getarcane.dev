@@ -84,8 +84,8 @@ crypto.InitEncryption(crypto.Config{
 })
 ```
 
-- An empty `EncryptionKey` panics when `Environment` is `"production"` and `AgentMode` is false.
-  Otherwise it falls back to a fixed development key.
+- An empty `EncryptionKey` panics unless `Environment` is `"development"`, where a fixed, public
+  development key is used. Never run with that key outside development.
 - Until `InitEncryption` runs, `Default`, `Encrypt`, and `Decrypt` return an `*InvalidKeyError`.
 
 ## Errors

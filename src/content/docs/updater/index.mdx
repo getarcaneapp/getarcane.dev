@@ -93,6 +93,7 @@ service, err := updater.New(updater.Config{
 | `ProjectUpdater`                                                             | `NewDockerComposeProjectUpdater(provider)`, which shells out to `docker compose`    |
 | `LabelPolicy`                                                                | `DefaultLabelPolicy()`, merged field by field. `UnmanagedReasonFunc` has no default |
 | `RunRecorder`, `Settings`, `Notifier`, `EventRecorder`, `UsedImageCollector` | Behavior disabled                                                                   |
+| `TagCandidateFilter`                                                         | Every selected tag is used                                                          |
 | `SelfUpdater`                                                                | Self-update targets fail with `ErrSelfUpdaterRequired`                              |
 | `Logger`                                                                     | `slog.Default()`                                                                    |
 
@@ -106,6 +107,9 @@ when a run ignores opt-outs.
 
 Set `SelfContainerID` to the ID (or ID prefix) of the container your application runs in. That
 container always goes to the `SelfUpdater`, whatever its labels.
+
+`OperationTimeout` bounds each Docker mutation and each Compose project update. Zero leaves the
+caller's context deadline unchanged.
 
 `Service.Close` shuts down the Docker client that `New` created. If you supplied your own
 `DockerClientProvider`, its lifecycle stays yours and `Close` does nothing.
@@ -198,19 +202,40 @@ if check.UpdateAvailable {
 `CheckContainerUpdate` and `CheckImageUpdate` never pull, recreate, or write pending records.
 `Status()` returns a snapshot of the containers and projects currently being updated.
 
+## Concurrent updates
+
+A `Service` is safe for concurrent use. Each container is claimed while it is updated, and a run
+skips a container another update already holds, with `ErrUpdateInProgress` as the reason.
+
+To hold a container or project during your own work, such as a manual redeploy, claim it yourself.
+Both callbacks are idempotent:
+
+```go
+release, err := service.BeginContainerUpdate(containerID)
+if err != nil {
+	return err // errors.Is(err, updater.ErrUpdateInProgress)
+}
+defer release()
+
+done := service.BeginProjectUpdate(projectID)
+defer done()
+```
+
 ## Container labels
 
-The default `LabelPolicy` reads these labels. They are also exported from `updater/labels`.
+The default `LabelPolicy` reads these labels. They are also exported from `updater/labels`. Label
+keys are matched case-insensitively.
 
-| Label                                         | Effect                                                           |
-| --------------------------------------------- | ---------------------------------------------------------------- |
-| `com.getarcaneapp.arcane.updater`             | `false` (or `0`, `no`, `off`) opts the container out of updates  |
-| `com.getarcaneapp.arcane.updater.strategy`    | `digest`, `tag`, or `auto`                                       |
-| `com.getarcaneapp.arcane.updater.constraint`  | Semver range for tag updates                                     |
-| `com.getarcaneapp.arcane.updater.tag-pattern` | Regex that selects tags and captures their version               |
-| `com.getarcaneapp.arcane.depends-on`          | Comma-separated container names to restart in dependency order   |
-| `com.getarcaneapp.arcane.stop-signal`         | Custom stop signal                                               |
-| `com.getarcaneapp.arcane` / `.agent`          | Marks a self-update target, which is handed to the `SelfUpdater` |
+| Label                                              | Effect                                                                                                |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `com.getarcaneapp.arcane.updater`                  | `false` (or `0`, `no`, `off`) opts the container out of updates                                       |
+| `com.getarcaneapp.arcane.updater.strategy`         | `digest`, `tag`, or `auto`                                                                            |
+| `com.getarcaneapp.arcane.updater.constraint`       | Semver range for tag updates                                                                          |
+| `com.getarcaneapp.arcane.updater.tag-pattern`      | Regex that selects tags and captures their version                                                    |
+| `com.getarcaneapp.arcane.updater.configured-image` | Set by the updater. Holds the configured image reference when a container had to run from an image ID |
+| `com.getarcaneapp.arcane.depends-on`               | Comma-separated container names to restart in dependency order                                        |
+| `com.getarcaneapp.arcane.stop-signal`              | Custom stop signal                                                                                    |
+| `com.getarcaneapp.arcane` / `.agent`               | Marks a self-update target, which is handed to the `SelfUpdater`                                      |
 
 ## Packages
 
@@ -221,15 +246,19 @@ The default `LabelPolicy` reads these labels. They are also exported from `updat
 | `updater/digest`              | OCI digest parsing and canonicalization                                                                                                        |
 | `updater/labels`              | The container label keys and the functions that read them                                                                                      |
 | `updater/registry`            | Registry tag listing, digest lookups, and pull rate limits. `FetchTags`, `FetchDigest`, and `FetchRegistryRateLimit` take a `registry.Request` |
-| `updater/types`               | `Policy`, `CheckRequest`, `CheckResult`, and Compose adapter contracts                                                                         |
 | `updater/pkg/utils/tagpolicy` | Semantic-version tag selection                                                                                                                 |
 
 ## Errors
 
 Match these with `errors.Is`: `ErrContainerNotFound`, `ErrSelfUpdaterRequired`,
-`ErrSelfUpdateContainer`, `ErrPendingStoreRequired`, `ErrImagePullerRequired`,
-`ErrDockerClientProviderRequired`, `ErrNilDockerClient`. `New` returns a `*ConfigError` naming the
-`Config` field it could not accept.
+`ErrSelfUpdateContainer`, `ErrUpdateInProgress`, `ErrDockerClientProviderRequired`,
+`ErrNilDockerClient`. `New` returns a `*ConfigError` naming the `Config` field it could not accept.
+
+:::note
+The separate `updater/types` package is gone. `Policy`, `CheckRequest`, `CheckResult`,
+`ProjectImageUpdater`, and `ServiceImageChange` are all in `updater`. `ErrPendingStoreRequired` and
+`ErrImagePullerRequired` were removed, because both fields now have defaults.
+:::
 
 </TabItem>
 <TabItem label="Tag policies" icon="seti:tag">
@@ -246,7 +275,8 @@ By default the updater keeps a container's configured tag and only follows that 
 | `tag`       | Select a newer tag. Requires a valid tag policy                                                                                                                                                                   |
 | `auto`      | Select a newer tag for stable, complete semantic versions such as `3.1.2` or `v3.1.2`. Moving tags (`latest`), partial versions (`3`, `3.1`), and ambiguous prerelease or variant tags fall back to digest checks |
 
-A constraint or tag pattern without a strategy behaves like `auto`.
+A constraint or tag pattern without a strategy requests tag selection, as `auto` does, and also
+accepts partial versions. See [Partial versions](#partial-versions).
 
 ## Configure with labels
 
@@ -266,6 +296,13 @@ services:
   current **minor** version for `0.x`.
 - An explicit constraint replaces that range.
 - Prereleases require a constraint that admits them, such as `>=3.1.2-0 <4.0.0`.
+
+### Partial versions
+
+With `strategy: tag`, a constraint, or a tag pattern, a partial current version such as `18.6`
+(`postgres:18.6`) is accepted. Only candidates with the same number of components qualify, so
+`18.6` can move to `18.7` but not to `18` or `18.7.1`. A bare `auto` strategy still uses digest
+checks for partial versions.
 
 ### Tag patterns
 
@@ -288,12 +325,10 @@ services:
 Tag policies come from the `LabelPolicy.TagPolicyFunc`. To use your own source:
 
 ```go
-import updatertypes "kit.getarcane.app/updater/types"
-
 service, err := updater.New(updater.Config{
 	LabelPolicy: updater.LabelPolicy{
-		TagPolicyFunc: func(labels map[string]string) updatertypes.Policy {
-			return updatertypes.Policy{Strategy: "auto", Constraint: ">=1.0.0 <2.0.0"}
+		TagPolicyFunc: func(labels map[string]string) updater.Policy {
+			return updater.Policy{Strategy: "auto", Constraint: ">=1.0.0 <2.0.0"}
 		},
 	},
 })
@@ -302,15 +337,34 @@ service, err := updater.New(updater.Config{
 To check an image you already have a reference and policy for:
 
 ```go
-check, err := service.CheckImageUpdate(ctx, updatertypes.CheckRequest{
+check, err := service.CheckImageUpdate(ctx, updater.CheckRequest{
 	ImageRef:      "example/app:3.1.2",
 	CurrentDigest: "sha256:...", // optional; avoids a local Docker lookup
-	Policy:        updatertypes.Policy{Strategy: "tag", Constraint: "3.x"},
+	Policy:        updater.Policy{Strategy: "tag", Constraint: "3.x"},
 })
 ```
 
 The selection logic is also available on its own in `updater/pkg/utils/tagpolicy`, as `Resolve`,
-`Select`, and `Version`.
+`Select`, `Candidates`, and `Version`. Versions are compared with
+[`kit/semver`](/kit/#kitsemver).
+
+### Rejecting a selected tag
+
+Set `Config.TagCandidateFilter` to veto a tag after selection, for example when it has no manifest
+for the running platform. A rejected tag is dropped and selection runs again with the next
+candidate:
+
+```go
+type platformFilter struct{}
+
+func (platformFilter) AcceptTag(ctx context.Context, c updater.TagCandidate) (bool, error) {
+	return hasManifestForHost(ctx, c.TargetRef)
+}
+```
+
+`TagCandidate` has `CurrentRef`, `TargetRef`, and `ImageID`, the image the container runs.
+`ImageID` is empty when the check has no container. An error keeps the candidate, unless the
+check's context is done, which fails the check.
 
 ## Pending updates and Compose
 
@@ -322,12 +376,13 @@ The selection logic is also available on its own in `updater/pkg/utils/tagpolicy
   `UpdateContainer` to update a stopped container.
 - Container-scoped and tag records are pulled and recreated one dependency unit at a time. A record
   is cleared only after every container it targets succeeded.
+- Conflicting pending targets for one container or Compose service fail before anything is pulled.
 
-For **Compose tag changes**, implement `types.ProjectImageUpdater` on your `ProjectUpdater`:
+For **Compose tag changes**, implement `updater.ProjectImageUpdater` on your `ProjectUpdater`:
 
 ```go
 UpdateServiceImages(ctx context.Context, projectID string,
-	changes map[string]types.ServiceImageChange) error
+	changes map[string]updater.ServiceImageChange) error
 ```
 
 The adapter must check that the stored service image still matches `ExpectedRef`, store
@@ -341,6 +396,9 @@ The default `RegistryTagLister` uses Docker configuration credentials and handle
 requesting 1000 tags per page. The caller's deadline applies to the whole listing; without one, it
 falls back to 120 seconds. A partial listing is never treated as "up to date". Replace
 `Config.RegistryTagLister` to supply your own credentials or registry client.
+
+`registry.FetchRegistryRateLimit` reads a registry's pull quota. A registry that sends no
+rate-limit headers reports no limit: the counts are nil and `Source` is empty.
 
 To list tags yourself, call `registry.FetchTags` with a `registry.Request`. A nil `Credential` is
 anonymous, and a nil `HTTPClient` uses `http.DefaultTransport`:

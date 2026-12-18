@@ -6,8 +6,8 @@ description: Shared Go helpers used across the kit.getarcane.app modules.
 import ModuleInfo from "../../components/ModuleInfo.astro";
 
 `kit` is the root module of the repository. It holds helpers that more than one nested module
-depends on: string and path utilities, Unicode normalization, registry host canonicalization, and
-more. Nested modules import `kit`. `kit` never imports them.
+depends on: string and path utilities, Unicode normalization, an in-memory cache, semantic
+versions, registry host canonicalization, and more. Nested modules import `kit`. `kit` never imports them.
 
 <ModuleInfo path="kit.getarcane.app" />
 
@@ -17,6 +17,9 @@ more. Nested modules import `kit`. `kit` never imports them.
 | ---------------------------------------- | --------------------------------------------------------------------- |
 | [`kit`](#kit)                            | General-purpose generics, string, path, and hashing helpers           |
 | [`kit/normalization`](#kitnormalization) | Opt-in Unicode NFC and whitespace normalization driven by struct tags |
+| [`kit/cache`](#kitcache)                 | In-memory LRU cache with TTL, single-flight loads, and stale reads    |
+| [`kit/semver`](#kitsemver)               | Semantic versions and version constraints                             |
+| [`kit/concurrency`](#kitconcurrency)     | Keyed locks, supervised goroutines, backoff, and snapshot state       |
 | [`kit/capture`](#kitcapture)             | Bounded, concurrency-safe output buffer                               |
 | [`kit/fs`](#kitfs)                       | Logical workspace path conversion for `os.Root`                       |
 | [`kit/fs/atomic`](#kitfsatomic)          | Crash-safe `os.WriteFile` replacement                                 |
@@ -41,6 +44,7 @@ import kit "kit.getarcane.app"
 ```go
 port := kit.ParseOrDefault(os.Getenv("PORT"), 3552, strconv.Atoi)
 name := kit.FromPtr(req.Name)             // "" when nil
+limit := kit.NonZeroPtr(req.Limit)        // nil when req.Limit is 0
 mode := kit.Ternary(debug, "dev", "prod")
 tags := kit.Unique([]string{"a", "b", "a"}) // [a b]
 count := kit.As[int](raw["count"], 0)     // type-asserted with a fallback
@@ -52,9 +56,35 @@ count := kit.As[int](raw["count"], 0)     // type-asserted with a fallback
 | `AsStringMap(value)`                   | Converts any map with string or interface keys to `map[string]any`           |
 | `Collect[T](value, mapper)`            | Maps a slice, an array, or a single value through `mapper`                   |
 | `FromPtr[T](ptr)`                      | Dereferences `ptr`, returning the zero value when it is nil                  |
+| `NonZeroPtr[T](value)`                 | Returns nil for the zero value, and a pointer to a copy otherwise            |
 | `ParseOrDefault[T](value, def, parse)` | Parses `value`, falling back to `def` when it is empty or invalid            |
 | `Ternary[T](cond, a, b)`               | Inline conditional                                                           |
 | `Unique(items)`                        | Distinct items in first-seen order                                           |
+
+### Option
+
+`Option[T]` tells an absent value apart from a present zero value. Its zero value is absent.
+
+```go
+usage := kit.Some(int64(0))            // present, even though it is zero
+usage = kit.None[int64]()              // absent
+usage = kit.PointerToOption(req.Usage) // nil pointer is absent
+port := kit.TupleToOption(os.LookupEnv("PORT")) // absent when ok is false
+
+if n, ok := usage.Get(); ok {
+	// ...
+}
+n := usage.OrElse(-1)
+```
+
+| Method                      | Description                                          |
+| --------------------------- | ---------------------------------------------------- |
+| `Get()`                     | The value and whether it is present                  |
+| `IsPresent()`, `IsAbsent()` | Presence checks                                      |
+| `OrElse(fallback)`          | The value, or `fallback` when absent                 |
+| `OrEmpty()`                 | The value, or the zero value when absent             |
+| `MustGet()`                 | The value. Panics when absent                        |
+| `ToPointer()`               | A pointer to a copy of the value, or nil when absent |
 
 ### Strings and parsing
 
@@ -66,6 +96,12 @@ count := kit.As[int](raw["count"], 0)     // type-asserted with a fallback
 | `RandomString(n)`                                        | `n` URL-safe characters from `crypto/rand`                                                 |
 | `SHA256Hex(s)`                                           | Hex SHA-256 of a `string` or `[]byte`                                                      |
 | `GetImageMimeType(ext)`                                  | MIME type for an image extension such as `png` or `svg` (no dot), or `""` when unknown     |
+| `LookupEnvOrFile(name)`                                  | `os.LookupEnv` with Docker secret support, described below                                 |
+
+`LookupEnvOrFile("DB_PASSWORD")` first looks for `DB_PASSWORD__FILE`, then `DB_PASSWORD_FILE`.
+When one names a readable file, its trimmed contents stand in for the variable. An unreadable file
+falls back to `DB_PASSWORD` itself. The two booleans report whether a value was found and whether
+it came from a file.
 
 ### Paths
 
@@ -81,8 +117,9 @@ count := kit.As[int](raw["count"], 0)     // type-asserted with a fallback
 
 - `CompareAddresses` and `CompareSubnets` sort IP and CIDR strings numerically.
   Pass them to `slices.SortFunc`.
-- `Fingerprint(values...)` returns an order-sensitive FNV-1a hash for change detection.
-  It is **not** collision resistant and must never back a security decision.
+- `Fingerprint(values...)` returns an order-sensitive FNV-1a hash for change detection. Maps are
+  hashed in sorted key order and cycles are handled. It is **not** collision resistant and must
+  never back a security decision.
 - `WriteRecord(w, fields...)` writes NUL-separated, newline-terminated records for stable content
   hashes.
 
@@ -129,6 +166,143 @@ name = normalization.Text(name, normalization.TextOptions{
 
 Don't use any of these on secrets.
 
+The package also holds three small tag helpers. `ParseMetaTag` splits a `k=v;other=val` struct tag
+value into a map, `ParseKeywords` splits a comma-separated keyword string, and
+`ExtractCategoryMetadata[T]()` collects the `catmeta` tags of `T`'s fields by category ID.
+
+## kit/cache
+
+A generic in-memory LRU cache. Configure it with a keyed literal and use it through a pointer. Do
+not change the fields after first use.
+
+```go
+import "kit.getarcane.app/cache"
+
+users := &cache.Cache[string, User]{
+	Capacity:        1000,
+	TTL:             5 * time.Minute,
+	RevalidateAfter: time.Minute,
+	Load: func(id string) (User, bool, error) {
+		return db.FindUser(id) // the bool reports whether the key exists
+	},
+}
+defer users.Close()
+
+user, found, err := users.Get("42")
+users.Set(cache.Entry[string, User]{Key: "7", Value: u, TTL: time.Hour})
+users.Delete("42")
+```
+
+| Field             | Description                                                                               |
+| ----------------- | ----------------------------------------------------------------------------------------- |
+| `Load`            | Fills misses for `Get`                                                                    |
+| `Revalidate`      | Reloads stale entries. Nil uses the loader of the read that found the entry               |
+| `Clone`           | Copies values on the way in and out, so callers never share cached memory                 |
+| `Capacity`        | Maximum number of entries. The least recently used is evicted first. Zero means unbounded |
+| `TTL`             | How long an entry stays fresh. Zero means entries never expire                            |
+| `JanitorInterval` | Sweeps expired entries in the background at this interval. Zero disables the sweep        |
+| `RevalidateAfter` | Keeps an entry this long past its TTL, described below                                    |
+| `CacheMisses`     | Remembers keys a loader reported as not found until their TTL passes                      |
+
+Concurrent misses for one key share a single load. A read inside the `RevalidateAfter` window
+returns the stale value and reloads it in the background. A failed reload keeps the stale value.
+
+`GetOrLoad(key, load)` uses a loader for one call. `Peek` reads without loading, refreshing
+recency, or checking expiry. `Keys`, `Values`, and `Range` list unexpired values, most recently
+used first. `Len` counts every entry, `Purge` removes them all, and `Close` stops the janitor.
+
+## kit/semver
+
+Parses, compares, and evaluates Semantic Versioning 2.0.0 versions and constraints. Every function
+accepts a version with or without a leading `v`.
+
+```go
+import "kit.getarcane.app/semver"
+
+v, err := semver.Parse("1.2")          // 1.2.0: missing minor and patch default to 0
+v, err = semver.ParseStrict("v1.2.3")  // requires MAJOR.MINOR.PATCH
+
+semver.Compare("1.2.3", "v1.10.0")     // -1
+semver.IsStable("1.2.3-rc.1")          // false
+
+tags := []string{"1.10.0", "1.2.0", "2.0.0"}
+semver.Sort(tags)
+
+c, err := semver.NewConstraint(">=1.2, <2")
+c.CheckString("1.10.0")                // true
+matching := semver.Filter(c, tags)     // [1.2.0 1.10.0]
+```
+
+The package-level helpers take a string or a parsed `Version`: `Compare`, `Max`, `Sort`,
+`SortBy`, `Filter`, `IsValid`, `IsStable`, `Canonical`, `Major`, `MajorMinor`, `Prerelease`, and
+`Build`. An invalid version string compares lower than a valid one. `IsValidStrict` requires all
+three core components.
+
+A `Version` has `Major`, `Minor`, `Patch`, `Prerelease`, and `Metadata` accessors, the comparisons
+`Compare`, `Equal`, `LessThan`, `LessThanEqual`, `GreaterThan`, and `GreaterThanEqual`, and
+`Original` for the string it was parsed from. It marshals as text, so it works in JSON.
+
+Constraints support the comparators `=`, `==`, `!=`, `<`, `<=`, `>`, and `>=`, the wildcards `*`,
+`x`, and `X`, tilde (`~`, `~>`) and caret (`^`) ranges, hyphen ranges (`1.2 - 1.4`), AND with a
+space or comma, and OR with `||`. A prerelease version only matches an OR group in which at least
+one comparator names a prerelease.
+
+Invalid input returns `ErrInvalidVersion` or `ErrInvalidConstraint`. `MustParse`,
+`MustParseStrict`, and `MustParseConstraint` panic instead.
+
+## kit/concurrency
+
+| Type or function                 | Purpose                                                                       |
+| -------------------------------- | ----------------------------------------------------------------------------- |
+| `KeyedMutex`                     | One mutex per key. Entries are dropped once nobody holds or awaits them       |
+| `Supervise`                      | Runs a function and restarts it with backoff when it fails                    |
+| `Backoff`                        | Retry delays with a base, a maximum, and optional jitter                      |
+| `Snapshot[T]`                    | Publishes immutable copies of a value for lock-free readers                   |
+| `StateMap[K, V]`                 | Serialized mutations of keyed state, with lock-free snapshot reads            |
+| `Signal[T]`                      | Delivers each published value once to every current subscriber                |
+| `SyncGate`                       | Skips a re-sync when the payload for a key has not changed since the last one |
+| `WaitGroup(ctx, group)`          | Waits for a `sync.WaitGroup`, or returns when the context ends                |
+| `RecoverToError`, `PanicToError` | Turn a panic in a worker goroutine into an error                              |
+
+```go
+import "kit.getarcane.app/concurrency"
+
+var locks concurrency.KeyedMutex // the zero value is ready to use
+
+func update(id string) {
+	defer locks.Lock(id)()
+	// work on id is serialized; other ids proceed concurrently
+}
+```
+
+`KeyedMutex` also has `RLock`, `TryLock`, and `LockContext`, which gives up when the context ends.
+
+`Supervise` keeps a long-running function alive:
+
+```go
+sup := concurrency.Supervise(ctx, concurrency.SuperviseConfig{
+	Name:    "event stream",
+	Run:     streamEvents,
+	Backoff: concurrency.Backoff{Base: time.Second, Max: time.Minute, Jitter: true},
+})
+defer sup.Stop(context.Background())
+
+state := sup.State() // Status, LastError, NextRetry, UpdatedAt
+```
+
+`State().Status` is one of `starting`, `running`, `retrying`, `needs_attention`, or `stopped`.
+`Restart` runs the function again right away.
+
+`errgroup` does not recover worker panics, so they crash the process. Defer `RecoverToError` as the
+first statement of each worker. It must be deferred directly, not from inside another closure:
+
+```go
+g.Go(func() (workerErr error) {
+	defer concurrency.RecoverToError(&workerErr, "image list worker")
+	// ...
+})
+```
+
 ## kit/capture
 
 A bounded `io.Writer` for build or process logs. Writes never fail. Once the limit is reached the
@@ -154,6 +328,7 @@ paths `os.Root` accepts (`config/app.yaml`).
   input returns `ErrInvalidPath`.
 - `LogicalPath(rel)` goes the other way.
 - `FormatMode(mode)` renders a file mode the way POSIX `stat` does.
+- `FilePerm` (`0o644`) and `DirPerm` (`0o755`) are the default permissions.
 
 ## kit/fs/atomic
 
@@ -208,8 +383,9 @@ registry.LookupKeys("docker.io")                  // every Docker Hub alias to p
 import "kit.getarcane.app/signals"
 
 ctx := signals.SignalContext(context.Background())
-// ctx is canceled on the first SIGINT or SIGTERM. A second signal, or a missed
-// 30-second graceful-shutdown deadline, forces the process to exit.
+// ctx is canceled on the first SIGINT or SIGTERM. A second signal more than a second
+// after the first, or a missed 30-second graceful-shutdown deadline, forces the
+// process to exit.
 ```
 
 Call `SignalContext` once per process. A second call panics.

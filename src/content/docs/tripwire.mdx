@@ -5,9 +5,9 @@ description: Recursive directory watching with debounced, deduplicated change ba
 
 import ModuleInfo from "../../components/ModuleInfo.astro";
 
-`tripwire` watches a directory tree and tells you what changed, in batches. It subscribes to every
-directory under a root, attaches new directories as they appear, and collects changes until the
-tree goes quiet. Then it delivers them in a single call.
+`tripwire` watches one or more directory trees and tells you what changed, in batches. It
+subscribes to every directory under each root, attaches new directories as they appear, and
+collects changes until every root goes quiet. Then it delivers them in a single call.
 
 <ModuleInfo path="kit.getarcane.app/tripwire" />
 
@@ -16,7 +16,8 @@ tree goes quiet. Then it delivers them in a single call.
 ```go
 import "kit.getarcane.app/tripwire"
 
-w, err := tripwire.New(projectsDir, tripwire.Config[string]{
+w, err := tripwire.New(tripwire.Config[string]{
+	Roots: []string{projectsDir},
 	Key: func(e tripwire.Event) (string, bool) {
 		base := filepath.Base(e.Path)
 		return e.Logical, base == "compose.yaml" || base == "docker-compose.yml"
@@ -39,7 +40,7 @@ if err := w.Start(ctx); err != nil {
 defer w.Stop()
 ```
 
-`New` only checks the config. `Start` subscribes to the tree, and when it returns `nil` every
+`New` only checks the config. `Start` subscribes to every root, and when it returns `nil` every
 existing directory within the depth limit is already watched. `Stop` shuts the watcher down and
 waits for a running `OnBatch` call to return.
 
@@ -59,7 +60,8 @@ The key type sets how changes are grouped:
 `Signal` is generic, and Go infers its type argument from the field, so no `[struct{}]` is needed:
 
 ```go
-w, err := tripwire.New(templatesDir, tripwire.Config[struct{}]{
+w, err := tripwire.New(tripwire.Config[struct{}]{
+	Roots:    []string{templatesDir},
 	Key:      tripwire.Signal,
 	OnBatch:  func(ctx context.Context, _ tripwire.Batch[struct{}]) { reloadTemplates(ctx) },
 	MaxDepth: 1,
@@ -73,8 +75,9 @@ w, err := tripwire.New(templatesDir, tripwire.Config[struct{}]{
 | Field     | Meaning                                                                                   |
 | --------- | ----------------------------------------------------------------------------------------- |
 | `Path`    | Real path reported by the OS. Inside a followed symlink, this is under the link target.   |
-| `Logical` | `Path` as seen from the root, with followed symlinks mapped back to where the link lives. |
-| `Rel`     | `Logical` relative to the root. `"."` for the root itself.                                |
+| `Logical` | `Path` as seen from its root, with followed symlinks mapped back to where the link lives. |
+| `Root`    | The cleaned entry of `Config.Roots` that `Logical` lies under.                            |
+| `Rel`     | `Logical` relative to `Root`. `"."` for the root itself.                                  |
 | `Op`      | `tripwire.Create`, `Write`, `Remove`, `Rename`, `Chmod`, or a combination.                |
 
 Use `Logical` or `Rel` when the key has to match paths from your own directory scan. Use `Path`
@@ -86,31 +89,52 @@ when you need to open the file.
 
 - the kernel's event queue overflowed (inotify `IN_Q_OVERFLOW`)
 - the subscription was lost and had to be rebuilt
-- the root was removed or renamed, then came back
+- a root was removed or renamed, and again when it comes back
 
 When `Resync` is set, reconcile everything instead of trusting `Keys` alone.
 
+## Multiple roots
+
+One watcher can watch several trees. All roots share one subscription and one debounce window, so
+a burst that spans several roots arrives as one batch. `Event.Root` and `Event.Rel` say which root
+an event belongs to.
+
+```go
+w, err := tripwire.New(tripwire.Config[string]{
+	Roots: []string{projectsDir, templatesDir},
+	Key:   tripwire.PathOf,
+	// ...
+})
+```
+
+- Each root is cleaned with `filepath.Clean`. Duplicates are dropped.
+- Roots must not be nested inside one another. `New` returns `ErrNestedRoots` when they are. The
+  check is lexical and does not resolve symlinks.
+- Roots are lost and restored independently. Losing one does not interrupt the others. Lost roots
+  are retried with `Backoff` until they come back.
+
 ## Configuration
 
-Only `Key` is required.
+`Roots` and `Key` are required.
 
 | Field            | Default                  | Meaning                                                                               |
 | ---------------- | ------------------------ | ------------------------------------------------------------------------------------- |
+| `Roots`          | (required)               | The directory trees to watch.                                                         |
 | `Key`            | (required)               | Maps an event to a key. `false` drops it.                                             |
 | `OnBatch`        | discard                  | Receives batches. Calls are serial. A panic is logged and delivery continues.         |
 | `SkipDir`        | watch all                | Returns `true` for directory base names that should not be watched or descended into. |
-| `Debounce`       | `2s`                     | How long the tree must be quiet before a batch is delivered.                          |
+| `Debounce`       | `2s`                     | How long every root must be quiet before a batch is delivered.                        |
 | `MaxDelay`       | `10 × Debounce`          | Upper limit on how long constant changes can hold a batch back.                       |
-| `MaxDepth`       | `0` (unlimited)          | Directory levels watched below the root. Direct children are depth 1.                 |
+| `MaxDepth`       | `0` (unlimited)          | Directory levels watched below each root. Direct children are depth 1.                |
 | `FollowSymlinks` | `false`                  | Watch symlinked directories and their targets.                                        |
-| `Backoff`        | `{Initial: 5s, Max: 5m}` | Retry delays while rebuilding a lost subscription.                                    |
+| `Backoff`        | `{Initial: 5s, Max: 5m}` | Retry delays for a lost root or subscription.                                         |
 | `Logger`         | `slog.Default()`         | Receives warnings about unwatchable directories and lost subscriptions.               |
 
 ### Debounce and MaxDelay
 
 Each change restarts the `Debounce` timer, so a burst of writes becomes one batch. Under constant
 churn the timer would never fire, so `MaxDelay` forces a delivery once the oldest pending change
-is that old.
+is that old. A `MaxDelay` below `Debounce` is raised to `Debounce`.
 
 While `OnBatch` runs, new changes keep collecting and are merged into the next batch. A slow
 callback delays batches but never loses keys.
@@ -138,6 +162,10 @@ With `FollowSymlinks: true`, a symlinked directory is watched through its target
 it are reported with a `Logical` path under the link. Symlink cycles are detected by device and
 inode, so a link that points back at an ancestor is walked only once.
 
+A link whose target is a root, lies inside one, or contains one is not followed, because that root
+already reports those directories under its own path. When links under two roots point at the same
+directory, events there are reported under the root listed first.
+
 `tripwire` uses `os.*` rather than [`acfs`](/acfs/) on purpose: it watches user-configured paths and
 may follow links whose targets live outside any confinement root.
 
@@ -145,13 +173,15 @@ may follow links whose targets live outside any confinement root.
 
 - `Start` on a running watcher is a no-op.
 - A watcher runs once. `Start` after `Stop` returns `tripwire.ErrStopped`.
-- If `Start` fails (for example, the root doesn't exist), the watcher is spent and releases its
-  resources. Calling `Stop` afterwards is safe but not required.
+- If `Start` fails (for example, a root doesn't exist), it returns the joined errors naming each
+  failed root. The watcher is spent and releases its resources. Calling `Stop` afterwards is safe but not required.
 - `Stop` is idempotent, safe to call from several goroutines, and safe to call before `Start`.
 - Changes not yet delivered when `Stop` is called are dropped.
 - Canceling the context passed to `Start` also stops the watcher.
 
-`New` returns `tripwire.ErrNoRoot` for an empty root and `tripwire.ErrNoKey` when `Key` is nil.
+`New` returns `tripwire.ErrNoRoot` when `Roots` is empty or holds an empty path,
+`tripwire.ErrNestedRoots` when one root lies inside another, and `tripwire.ErrNoKey` when `Key` is
+nil.
 
 ## Linux watch limits
 

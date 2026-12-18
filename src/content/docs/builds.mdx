@@ -16,10 +16,7 @@ or push the result.
 The host application supplies three small providers:
 
 ```go
-import (
-	"kit.getarcane.app/builds/api"
-	"kit.getarcane.app/builds/types"
-)
+import "kit.getarcane.app/builds/api"
 
 svc, err := api.NewService(api.Config{
 	SettingsProvider:     settings,      // BuildSettings()
@@ -34,14 +31,14 @@ if err != nil {
 
 `NewService` checks the required providers once, when you create the service.
 `SettingsProvider` and `DockerClientProvider` are required. A missing one returns
-`*types.BuildSettingsProviderUnavailableError` or `*types.BuildDockerServiceUnavailableError`.
+`*api.BuildSettingsProviderUnavailableError` or `*api.BuildDockerServiceUnavailableError`.
 `RegistryAuthProvider` and `Logger` are optional. `Logger` defaults to `slog.Default()`.
 
-| Interface                    | Method                                   | Purpose                                          |
-| ---------------------------- | ---------------------------------------- | ------------------------------------------------ |
-| `types.SettingsProvider`     | `BuildSettings() BuildSettings`          | Default provider, Depot credentials, and timeout |
-| `types.DockerClientProvider` | `GetClient(ctx) (*client.Client, error)` | Docker client for local builds and loads         |
-| `types.RegistryAuthProvider` | `GetAllRegistryAuthConfigs(ctx)`         | Registry credentials for pulls and pushes        |
+| Interface                  | Method                                   | Purpose                                          |
+| -------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| `api.SettingsProvider`     | `BuildSettings() BuildSettings`          | Default provider, Depot credentials, and timeout |
+| `api.DockerClientProvider` | `GetClient(ctx) (*client.Client, error)` | Docker client for local builds and loads         |
+| `api.RegistryAuthProvider` | `GetAllRegistryAuthConfigs(ctx)`         | Registry credentials for pulls and pushes        |
 
 `BuildSettings` fields:
 
@@ -54,7 +51,7 @@ if err != nil {
 ## Build an image
 
 ```go
-result, err := svc.BuildImage(ctx, types.BuildRequest{
+result, err := svc.BuildImage(ctx, api.BuildRequest{
 	ContextDir: "/srv/projects/web",
 	Dockerfile: "Dockerfile",
 	Tags:       []string{"registry.example.com/web:latest"},
@@ -82,6 +79,23 @@ that error too. The last argument is a service name. It is currently unused, so 
   an error.
 - `ContextDir` is required and must exist.
 
+- A context path or Dockerfile path of the wrong type, such as a file where a directory is expected,
+  is rejected before the build starts.
+
+### How local builds run
+
+A `local` build opens a BuildKit session through the Docker daemon when the daemon advertises
+BuildKit. Network mode, extra hosts, `shmSize`, and ulimits are forwarded to that session.
+
+It falls back to the Docker Engine build API when the daemon does not offer BuildKit, such as
+Podman or the classic builder, when the session cannot be opened, or when `Isolation` is set. The
+fallback is not available for a Dockerfile that declares a `# syntax=` frontend or uses
+BuildKit-only instruction flags. Such a build fails if no BuildKit session can be opened. The
+fallback also cannot build for more than one platform.
+
+Registry credentials come from `RegistryAuthProvider`, with the Docker config file as a fallback
+when pushing.
+
 ### Provider limitations
 
 | Provider | Rejects                                                                                |
@@ -92,8 +106,8 @@ that error too. The last argument is a service name. It is currently unused, so 
 ## Errors
 
 Validation failures use concrete error types, so you can match them with `errors.As`. Examples
-include `*types.BuildTagsRequiredError`, `*types.DepotBuildPushRequiredError`,
-`*types.DockerfileAndInlineMutuallyExclusiveError`, and `*types.BuildContextDirRequiredError`.
+include `*api.BuildTagsRequiredError`, `*api.DepotBuildPushRequiredError`,
+`*api.DockerfileAndInlineMutuallyExclusiveError`, and `*api.BuildContextDirRequiredError`.
 Options a provider doesn't support are reported together in one plain error.
 Exporter failures (`BuildKitImageExporterError`, `BuildKitDockerExporterError`) wrap the
 underlying cause.
@@ -102,5 +116,17 @@ underlying cause.
 
 | Package                    | Contents                                                                                                                          |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `builds/pkg/docker`        | `ClientOpts` and `SessionDialer` for connecting a BuildKit client through the Docker API. Also `RenderJSONMessageStream`          |
+| `builds/pkg/docker`        | `ClientOpts` and `SessionDialer` for connecting a BuildKit client through the Docker API                                          |
 | `builds/pkg/contextsource` | Parses Git build context strings in the form `repo#ref:subdir`. Rejects a subdirectory that is absolute or escapes the repository |
+
+`RenderJSONMessageStream` is no longer in `builds/pkg/docker`. Use the one in
+[`docker`](/docker/#progress).
+
+`BuildImage` needs a local context directory. For a Git build context, parse the source with
+`contextsource.ParseGitBuildContextSource`, clone the repository yourself, and pass the resulting
+directory as `ContextDir`.
+
+:::note
+The separate `builds/types` package is gone. `BuildRequest`, `BuildResult`, `BuildSettings`, the
+provider interfaces, and the error types are all in `builds/api`.
+:::

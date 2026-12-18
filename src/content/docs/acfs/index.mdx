@@ -11,6 +11,9 @@ streaming reads and writes that **can never escape a root directory**. Logical p
 with `os.Root`, `..` components are collapsed, and a symlink whose target escapes the root reports
 `ErrOutsideRoot` instead of being followed.
 
+`Root` is the confined API. `Host` offers the same operations on absolute host paths, without
+confinement, for the places that have no natural root.
+
 <ModuleInfo path="kit.getarcane.app/acfs" />
 
 <div class="page-tabs">
@@ -19,7 +22,7 @@ with `os.Root`, `..` components are collapsed, and a symlink whose target escape
 
 ## Concepts
 
-Every operation is a method on `acfs.Root`. Two paths are involved:
+Most operations are methods on `acfs.Root`. Two paths are involved:
 
 - **`Root.Path`** is the real host directory that acts as the boundary, for example
   `/var/lib/docker/volumes/app/_data`. `Root` is a plain value, so build it with a literal:
@@ -33,10 +36,7 @@ does not touch the filesystem. A host path outside `root.Path` returns `ErrOutsi
 ## Reading
 
 ```go
-import (
-	"kit.getarcane.app/acfs"
-	"kit.getarcane.app/acfs/types"
-)
+import "kit.getarcane.app/acfs"
 
 root := acfs.Root{Path: "/var/lib/docker/volumes/example/_data"}
 
@@ -46,7 +46,7 @@ if err != nil {
 }
 
 // Zero WalkOptions means no depth or entry limit.
-res, err := root.Walk(ctx, "/logs", types.WalkOptions{}, func(entry types.Entry) error {
+res, err := root.Walk(ctx, "/logs", acfs.WalkOptions{}, func(entry acfs.Entry) error {
 	fmt.Println(entry.Path, entry.Mode, entry.Size)
 	return nil
 })
@@ -54,15 +54,20 @@ res, err := root.Walk(ctx, "/logs", types.WalkOptions{}, func(entry types.Entry)
 data, err := root.ReadFile(ctx, "/config.yaml")
 ```
 
-| Method                | Description                                                                                                                                                                                                                          |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `List` / `ListEach`   | Direct children of a directory. `ListEach` streams them in name order without keeping them all in memory                                                                                                                             |
-| `Walk`                | Every descendant, depth first, in deterministic order. Symlinks are not followed. `types.WalkOptions{MaxDepth, MaxEntries}` bounds the walk, and the returned `types.WalkResult` reports the count and whether anything was left out |
-| `Stat`                | Metadata for one path. With `types.StatOptions{FollowFinal: true}`, the final link is resolved and `Entry.Path` is the resolved logical path                                                                                         |
-| `Exists`              | Reports existence without following the final link, so a dangling link counts as existing                                                                                                                                            |
-| `ReadFile`            | Whole contents of a regular file                                                                                                                                                                                                     |
-| `OpenRead` / `ReadTo` | Streaming reads with an optional byte limit                                                                                                                                                                                          |
-| `OpenReadSeek`        | A seekable reader over the whole file, for example for HTTP range requests                                                                                                                                                           |
+| Method                | Description                                                                                                                                                                                                                        |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `List` / `ListEach`   | Direct children of a directory. `ListEach` visits them in name order. `acfs.ListOptions{MaxEntries}` stops after that many names, and the returned `acfs.ListResult` reports the count and whether anything was left out           |
+| `Walk`                | Every descendant, depth first, in deterministic order. Symlinks are not followed. `acfs.WalkOptions{MaxDepth, MaxEntries}` bounds the walk, and the returned `acfs.WalkResult` reports the count and whether anything was left out |
+| `Stat`                | Metadata for one path. With `acfs.StatOptions{FollowFinal: true}`, the final link is resolved and `Entry.Path` is the resolved logical path                                                                                        |
+| `Exists`              | Reports existence without following the final link, so a dangling link counts as existing                                                                                                                                          |
+| `ReadFile`            | Whole contents of a regular file                                                                                                                                                                                                   |
+| `OpenRead` / `ReadTo` | Streaming reads with an optional byte limit                                                                                                                                                                                        |
+| `OpenReadSeek`        | A seekable reader over the whole file, for example for HTTP range requests                                                                                                                                                         |
+| `Readlink`            | The stored target of a symbolic link, verbatim                                                                                                                                                                                     |
+
+An `Entry` carries `UID`, `GID`, `Device`, and `Inode` on Unix, so you can copy ownership or compare
+identity the way `os.SameFile` does. `Mode` is a display string. `UnixMode` holds the raw
+`os.FileMode` bits.
 
 ## Writing
 
@@ -89,18 +94,73 @@ the caller must coordinate writers and handle recovery. In-place writes also ref
 the final path component.
 :::
 
+Set `Exclusive` to publish the complete file only when the target does not exist. Otherwise the
+write returns `ErrAlreadyExists`. `Exclusive` cannot be combined with `InPlace`:
+
+```go
+err = root.Write(ctx, "/config.yaml", data, acfs.WriteOptions{
+	Mode:      0o644,
+	Exclusive: true,
+})
+```
+
 | Method                             | Description                                                                                                                                                   |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Write`                            | Writes a byte slice, atomically or in place                                                                                                                   |
 | `WriteFrom`                        | Atomically writes exactly `WriteFromOptions.Size` bytes from an `io.Reader`, with `WriteFromOptions.Mode`. The destination is unchanged if the transfer fails |
 | `WriteAt`                          | Writes at an offset in an existing file, in place                                                                                                             |
+| `OpenFile`                         | Opens a regular file as an `*os.File`, described below                                                                                                        |
+| `CreateTemp`                       | Creates a uniquely named `0o600` file and returns it open, with its logical path                                                                              |
+| `Sync`                             | Flushes a regular file or directory to stable storage                                                                                                         |
 | `Mkdir` / `MkdirAll` / `MkdirTemp` | Directory creation. `MkdirTemp` returns a logical path and leaves cleanup to the caller                                                                       |
 | `Rename`                           | `os.Rename` semantics within one root. A cross-device rename returns `EXDEV` unchanged                                                                        |
 | `Remove`                           | Removes a file, link, or empty directory. **Returns** a not-exist error                                                                                       |
 | `RemoveAll`                        | Removes a whole tree. A missing target is not an error                                                                                                        |
+| `Chmod` / `Chown` / `Chtimes`      | Change mode, owner, and times. A uid or gid of `-1`, or a zero time, is left unchanged                                                                        |
+| `Lchown`                           | Changes the owner without following the final link                                                                                                            |
+| `Symlink`                          | Creates a link whose target must stay inside the root. An absolute target is stored as the equivalent relative path                                           |
+
+`OpenFile` takes typed options instead of `os.O_*` flags. `Read` or `Write` is required:
+
+```go
+f, err := root.OpenFile(ctx, "/run/lock", acfs.OpenOptions{
+	Write:     true,
+	Create:    true,
+	Exclusive: true,
+	Mode:      0o600,
+})
+```
+
+`Exclusive` requires `Create`. `Truncate` and `Append` require `Write`. A combination that cannot
+open a file returns `ErrInvalidOpenOptions`.
 
 Temporary files use the reserved `.acfs-write-` prefix. Paths containing that prefix are rejected,
 and `List`, `Walk`, and `CopyTo` hide them.
+
+## Symbolic links
+
+No `Root` operation reads, writes, or follows a link outside the root. Links inside the root are
+handled per operation:
+
+- **Links in the parent path are resolved** by `Write`, `WriteFrom`, `WriteAt`, `Mkdir`,
+  `MkdirAll`, `MkdirTemp`, `CreateTemp`, `Rename`, `Remove`, `RemoveAll`, `Sync`, and a read-only
+  `OpenFile`.
+- **Any link in the path is refused** with `ErrSymlink` by `Chmod`, `Chown`, `Lchown`, `Chtimes`,
+  `Symlink`, a writing `OpenFile`, and `Apply`.
+- **A final link is refused** by `Write` with `InPlace`, a writing `OpenFile`, `Chmod`, `Chown`,
+  `Chtimes`, and `Sync`. `Lchown`, `Remove`, `RemoveAll`, and `Rename` act on the link itself.
+
+On Linux, mutations act through a parent directory descriptor opened without following symbolic
+links, so a concurrent writer cannot redirect them. Other systems check the path, then act on it.
+
+:::note[Threat model]
+A process that can write inside the root at the same time can already create links and replace
+files there, so ACFS does not protect the root's contents from it. ACFS will not act on its behalf
+outside the root, though. An atomic write or `Apply` that finds its staged file or published name
+replaced returns `ErrReplaced` instead of success. This narrows the race window but does not close
+it. A directory that ACFS has opened, and another process then moves outside the root, stays
+writable through the open descriptor until the operation finishes.
+:::
 
 ## Copying and mirroring
 
@@ -109,16 +169,17 @@ src := acfs.Root{Path: "/srv/staging"}
 dst := acfs.Root{Path: "/srv/live"}
 
 // Copy one root into another. Symlinks, sockets, FIFOs, and devices are skipped.
-res, err := src.CopyTo(ctx, dst, types.CopyOptions{TolerateUnreadable: true})
+res, err := src.CopyTo(ctx, dst, acfs.CopyOptions{TolerateUnreadable: true})
 fmt.Println(res.Copied, res.Skipped)
 
 // Make dst match src, updating files IN PLACE so bind mounts keep working.
-err = src.MirrorTo(ctx, dst, types.MirrorOptions{
+err = src.MirrorTo(ctx, dst, acfs.MirrorOptions{
 	Preserve: []string{".env"},
 })
 ```
 
-The two roots of `CopyTo` must be separate and must not nest.
+The two roots of `CopyTo` must be separate and must not nest. Copied files lose their setuid and
+setgid bits.
 
 `MirrorTo` first removes destination entries that are missing from the source or have a different
 type, then copies over the rest. Files whose content already matches are left untouched, including
@@ -127,23 +188,23 @@ stopping half-way would leave a live directory in a worse, mixed state.
 
 ## Batch changes
 
-`Root.Apply` runs an ordered `types.ApplyManifest` of create, update, rename, move, and delete
-operations. It stops at the first failure and returns a `*types.ApplyError` that gives the index of
+`Root.Apply` runs an ordered `acfs.ApplyManifest` of create, update, rename, move, and delete
+operations. It stops at the first failure and returns an `*acfs.ApplyError` that gives the index of
 the failing change. The staging root holds the files that `create_file` and `update_file` changes
 name in `StagedName`. It does **not** roll back. If you need a transaction, restore your own backup.
 
 ```go
-applied, err := root.Apply(ctx, acfs.Root{Path: stagingDir}, types.ApplyManifest{
-	Version: types.ProtocolVersion,
-	Changes: []types.ApplyChange{
-		{Operation: types.ApplyCreateFolder, Path: "/conf.d"},
+applied, err := root.Apply(ctx, acfs.Root{Path: stagingDir}, acfs.ApplyManifest{
+	Version: acfs.ProtocolVersion,
+	Changes: []acfs.ApplyChange{
+		{Operation: acfs.ApplyCreateFolder, Path: "/conf.d"},
 		{
-			Operation:  types.ApplyRename,
+			Operation:  acfs.ApplyRename,
 			Path:       "/old.yaml",
 			TargetPath: "/new.yaml",
 		},
 		{
-			Operation: types.ApplyDelete,
+			Operation: acfs.ApplyDelete,
 			Path:      "/tmp",
 			Recursive: true,
 		},
@@ -151,22 +212,44 @@ applied, err := root.Apply(ctx, acfs.Root{Path: stagingDir}, types.ApplyManifest
 })
 ```
 
+## Host paths
+
+`acfs.Host{}` has the same methods as `Root`, but takes absolute host paths, applies no
+confinement, and follows symbolic links the way the `os` package does. Use it where there is no
+natural root, and keep `Root` for anything a user can name.
+
+```go
+host := acfs.Host{}
+
+data, err := host.ReadFile(ctx, "/proc/self/mountinfo")
+err = host.Write(ctx, "/etc/myapp/config.yaml", data, acfs.WriteOptions{Mode: 0o644})
+```
+
+- `Host.ReadFile` reads to EOF, so `/proc` files that report a size of zero are read in full.
+- `acfs.Host{Special: true}` lets `OpenRead`, `ReadFile`, `ReadTo`, and `OpenFile` open FIFOs and
+  character devices such as `/dev/stdin`. `OpenRead` reports a size of `-1` for them.
+- `Host.CopyDir` and `Host.MirrorDir` are the host-path versions of `CopyTo` and `MirrorTo`.
+
+The `acfs.FS` interface covers the methods `Root` and `Host` share, so code can accept either.
+`Walk`, `LogicalPath`, `CopyTo`, `MirrorTo`, and `Apply` are only on `Root`.
+
 ## Errors
 
 ACFS sentinels classify policy failures:
 
 `ErrInvalidPath`, `ErrOutsideRoot`, `ErrSymlinkLoop`, `ErrSymlink`, `ErrIsDirectory`,
 `ErrNotDirectory`, `ErrNotFile`, `ErrNotEmpty`, `ErrAlreadyExists`, `ErrRootRemoval`,
-`ErrSizeMismatch`.
+`ErrSizeMismatch`, `ErrReplaced`, `ErrInvalidOpenOptions`, `ErrInvalidWriteOptions`.
 
 Errors from the operating system are wrapped, not translated, so the standard predicates keep
 working: `errors.Is(err, fs.ErrNotExist)`, `errors.Is(err, fs.ErrExist)`, and
 `errors.Is(err, os.ErrPermission)`.
 
-## acfs/types
+## Types
 
-Holds the public data contracts: `Entry`, the option and result types, and the versioned JSON
-response types used by the command-line protocol (see the **CLI** tab).
+The public data contracts live in the `acfs` package itself: `Entry`, the option and result types,
+and the versioned JSON response types used by the command-line protocol (see the **CLI** tab).
+The separate `acfs/types` package is gone. Replace `types.X` with `acfs.X`.
 
 </TabItem>
 <TabItem label="CLI" icon="seti:shell">
@@ -183,14 +266,14 @@ acfs list|walk|stat|read|write|mkdir|remove|apply|version
 
 | Command   | Output                                                                                         |
 | --------- | ---------------------------------------------------------------------------------------------- |
-| `list`    | One JSON `ListResponse` with `entries`                                                         |
+| `list`    | One JSON `ListResponse` with `entries`. `--limit N` emits at most `N` and sets `truncated`     |
 | `stat`    | One JSON `StatResponse` with `entry`                                                           |
 | `walk`    | NDJSON `WalkRecord` lines, always ending with an `end` record. Supports depth and entry limits |
 | `read`    | A 16-byte `ARCW` protocol-v2 header followed by the raw file content                           |
 | `apply`   | One JSON `ApplyResponse` with the number of changes applied                                    |
 | `version` | One JSON `VersionResponse` including the supported `protocol`                                  |
 
-Every response includes a `version` field matching `types.ProtocolVersion` (currently `2`).
+Every response includes a `version` field matching `acfs.ProtocolVersion` (currently `2`).
 
 ## Errors
 
@@ -207,7 +290,7 @@ else:
 }
 ```
 
-`code` is a stable `types.ErrorCode`:
+`code` is a stable `acfs.ErrorCode`:
 
 `invalid_path`, `outside_root`, `symlink`, `symlink_loop`, `not_found`, `already_exists`,
 `not_directory`, `not_file`, `not_empty`, `is_directory`, `size_mismatch`, `root_removal`,

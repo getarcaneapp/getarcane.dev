@@ -16,9 +16,9 @@ through small interfaces, so the modules fit into any Go application.
 
 | Module                             | Import path                        | Use it for                                               |
 | ---------------------------------- | ---------------------------------- | -------------------------------------------------------- |
-| [kit](/kit/)                       | `kit.getarcane.app`                | Shared helpers, byte sizes, secret encryption            |
+| [kit](/kit/)                       | `kit.getarcane.app`                | Shared helpers, caching, semver, byte sizes, encryption  |
 | [acfs](/acfs/)                     | `kit.getarcane.app/acfs`           | Filesystem access that can never escape a root directory |
-| [tripwire](/tripwire/)             | `kit.getarcane.app/tripwire`       | Watching a directory tree for changes                    |
+| [tripwire](/tripwire/)             | `kit.getarcane.app/tripwire`       | Watching directory trees for changes                     |
 | [docker](/docker/)                 | `kit.getarcane.app/docker`         | Docker Engine helpers, old-daemon compat, live streams   |
 | [docker/convert](/docker/convert/) | `kit.getarcane.app/docker/convert` | `docker run` → Compose conversion                        |
 | [builds](/builds/)                 | `kit.getarcane.app/builds`         | BuildKit builds via Docker or Depot                      |
@@ -48,6 +48,19 @@ new releases are only on `kit.getarcane.app`. Rewrite your imports:
 | `go.getarcane.app/streams/<pkg>` | `kit.getarcane.app/docker/streams/<pkg>` |
 | `go.getarcane.app/<module>`      | `kit.getarcane.app/<module>`             |
 
+## Types moved into the main packages
+
+The separate `types` packages are gone. Each module's public types and errors now live in its main
+package, so one import replaces two:
+
+| Old import path                          | New import path                    |
+| ---------------------------------------- | ---------------------------------- |
+| `kit.getarcane.app/acfs/types`           | `kit.getarcane.app/acfs`           |
+| `kit.getarcane.app/builds/types`         | `kit.getarcane.app/builds/api`     |
+| `kit.getarcane.app/docker/types`         | `kit.getarcane.app/docker`         |
+| `kit.getarcane.app/docker/convert/types` | `kit.getarcane.app/docker/convert` |
+| `kit.getarcane.app/updater/types`        | `kit.getarcane.app/updater`        |
+
 ## How the repository is laid out
 
 Every module is a directory in the repository with its own `go.mod`. The root `kit` module lives
@@ -55,7 +68,7 @@ in `kit/`:
 
 - Modules may import `kit`. `kit` never imports another module.
 - Code only moves into `kit` once it has a concrete contract that more than one module needs.
-- Each module is tagged independently, for example `kit/v0.5.0` or `updater/v0.12.0`.
+- Each module is tagged independently, for example `kit/v0.9.0` or `updater/v0.15.1`.
 
 ## Stability
 

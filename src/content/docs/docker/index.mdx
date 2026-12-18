@@ -6,8 +6,8 @@ description: Helpers for working with the Docker Engine API.
 import ModuleInfo from "../../../components/ModuleInfo.astro";
 
 `docker` collects everyday Docker Engine API helpers: container names and
-Compose labels, mount translation, network selection, exec, log streaming, progress rendering, and
-cached volume usage. It works with the
+Compose labels, mount translation, network selection, exec, file copies, log streaming, progress
+rendering, and cached volume usage. It works with the
 [`github.com/moby/moby/client`](https://pkg.go.dev/github.com/moby/moby/client) SDK.
 
 <ModuleInfo path="kit.getarcane.app/docker" />
@@ -52,8 +52,27 @@ code, err := docker.ExecInContainer(ctx, cli, docker.ExecRequest{
 })
 ```
 
+A nil `Stdout` or `Stderr` discards that stream.
+
 For lower-level streams, `StartStdCopy` demultiplexes in a goroutine and `WaitStdCopy` waits for it,
 treating a normal end of stream as success.
+
+## Copying files
+
+```go
+// Write files below /etc/app. Keys are paths relative to the destination directory.
+err := docker.CopyToContainer(ctx, cli, containerID, "/etc/app", map[string][]byte{
+	"config.yaml":      config,
+	"conf.d/extra.yml": extra,
+})
+
+// Read one file. The caller closes the reader.
+rc, size, err := docker.CopyFromContainer(ctx, cli, containerID, "/etc/app/config.yaml")
+```
+
+`CopyToContainer` creates the parent directories it needs. Files are written with mode `0644` and
+directories with `0755`. `CopyFromContainer` returns `ErrArchiveDirectory` when the path is a
+directory.
 
 ## Logs
 
@@ -62,8 +81,7 @@ logs := make(chan string)
 go func() {
 	defer close(logs)
 	_ = docker.StreamContainerLogs(ctx, reader, logs, docker.LogOptions{
-		Follow: true,
-		TTY:    inspect.Config.Tty,
+		TTY: inspect.Config.Tty,
 	})
 }()
 
@@ -74,10 +92,9 @@ for line := range logs {
 
 | Function                   | Description                                                                                                               |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `StreamContainerLogs`      | Handles both raw TTY streams and multiplexed stdout/stderr. `LogOptions` sets `Follow` and `TTY`                          |
+| `StreamContainerLogs`      | Handles both raw TTY streams and multiplexed stdout/stderr. `LogOptions.TTY` marks a raw TTY stream                       |
 | `StreamMultiplexedLogs`    | Demultiplexes and sends non-empty lines. Stderr lines get a `[STDERR] ` prefix. A read error on either stream is returned |
-| `ReadAllLogs`              | Same as above, for non-follow streams                                                                                     |
-| `ReadLogLines`             | Sends each line from any reader with an optional prefix                                                                   |
+| `ReadLogLines`             | Sends each non-empty line from any reader with an optional prefix. Lines longer than 1 MiB are split                      |
 | `IsExpectedStreamEndError` | Tells a normal end of stream apart from a real failure                                                                    |
 | `NewLogLineWriter`         | Wraps an `io.Writer` so each written line becomes a `{"log":"..."}` NDJSON frame                                          |
 
@@ -86,8 +103,8 @@ for line := range logs {
 `RenderJSONMessageStream(reader, out)` renders a pull, push, build, or load JSON message stream the
 way the Docker CLI prints it in non-TTY mode. Daemon-reported errors are returned unchanged.
 
-The `docker/types` package defines `ProgressWriterKey`, a context key for passing an `io.Writer` that
-receives progress output, such as one wrapping an HTTP response.
+`docker.ProgressWriterKey` is a context key for passing an `io.Writer` that receives progress
+output, such as one wrapping an HTTP response. It used to live in `docker/types`, which is gone.
 
 ## Mounts
 
@@ -108,6 +125,8 @@ whether those files come from bind mounts or named volumes.
 m := docker.MountForSubpath(self.Mounts, "/app/data/projects/demo", "/workspace")
 ```
 
+Each helper returns nil when no bind or volume mount covers the path.
+
 ## Networks
 
 | Function                               | Description                                                                                 |
@@ -119,12 +138,35 @@ m := docker.MountForSubpath(self.Mounts, "/app/data/projects/demo", "/workspace"
 
 ## Volumes
 
-Volume usage (`docker system df -v`) is slow, so it is cached for each daemon:
+Volume usage (`docker system df -v`) is slow, so cache it with a `VolumeUsageCache`. One cache
+holds a snapshot for each daemon host. Create it once and share it:
 
-| Function                                                   | Description                                                                              |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `GetVolumeUsageData`                                       | Current data. Concurrent callers share one in-flight refresh                             |
-| `GetVolumeUsageDataStaleWhileRevalidate`                   | Returns the cached snapshot immediately (as `mo.Option`) and refreshes in the background |
-| `FetchVolumeUsageData`                                     | Skips the cache                                                                          |
-| `InvalidateVolumeUsageCache`                               | Clears the cache after a change                                                          |
-| `GetContainersUsingVolume` / `FilterContainersUsingVolume` | Containers that mount a volume. For batches, list containers once and use `Filter…`      |
+```go
+usage := docker.NewVolumeUsageCache(docker.VolumeUsageCacheConfig{})
+
+volumes, err := usage.Get(ctx, cli)
+
+// Return whatever is cached right now and refresh in the background.
+if cached, ok := usage.GetStaleWhileRevalidate(ctx, cli).Get(); ok {
+	// ...
+}
+
+usage.Invalidate(cli) // after creating or removing a volume
+```
+
+| Method or function                                         | Description                                                                                              |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `VolumeUsageCache.Get`                                     | Current data. Concurrent callers share one in-flight refresh, and each caller honors its own context     |
+| `VolumeUsageCache.GetStaleWhileRevalidate`                 | Returns the cached snapshot immediately as a [`kit.Option`](/kit/#option) and refreshes when it is stale |
+| `VolumeUsageCache.Invalidate`                              | Drops the snapshot for the client's daemon                                                               |
+| `FetchVolumeUsageData`                                     | Skips the cache                                                                                          |
+| `GetContainersUsingVolume` / `FilterContainersUsingVolume` | Containers that mount a volume. For batches, list containers once and use `Filter…`                      |
+
+Zero `VolumeUsageCacheConfig` fields use the defaults: `Capacity` 16 daemons, `TTL` 30 seconds,
+`RefreshTimeout` 30 seconds, and `Logger` `slog.Default()`.
+
+:::note
+The package-level `GetVolumeUsageData`, `GetVolumeUsageDataStaleWhileRevalidate`, and
+`InvalidateVolumeUsageCache` functions were removed along with the global cache behind them. Use
+the methods above.
+:::
